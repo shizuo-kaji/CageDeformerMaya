@@ -363,11 +363,63 @@ class UI_CageDeformer(object):
             self.updateUI()
         return sample_path
 
-    def _paint_weights(self):
+    def _paint_weights(self, target_node=None):
+        deformer_types = DEFORMER_TYPES + ["cageDeformerMVC"]
+        loaded_types = []
+        for dt in deformer_types:
+            try:
+                if cmds.pluginInfo(dt, query=True, loaded=True) or cmds.pluginInfo(dt + ".py", query=True, loaded=True):
+                    loaded_types.append(dt)
+                    cmds.makePaintable(dt, "weights", attrType="multiFloat", shapeMode="deformer")
+            except Exception:
+                pass
+        chosen_dtype, chosen_node = None, None
+        sel = cmds.ls(selection=True, long=True) or []
+        for s in sel:
+            try:
+                hist = cmds.listHistory(s, pruneDagObjects=True) or []
+            except Exception:
+                hist = []
+            for h in hist:
+                nt = cmds.nodeType(h)
+                if nt in deformer_types:
+                    chosen_dtype, chosen_node = nt, h
+                    break
+            if chosen_node:
+                break
+        if not chosen_node:
+            candidates = []
+            if target_node and cmds.objExists(target_node) and cmds.nodeType(target_node) in deformer_types:
+                candidates.append((cmds.nodeType(target_node), target_node))
+            for dt in loaded_types:
+                for n in (cmds.ls(type=dt) or []):
+                    candidates.append((dt, n))
+            for dt, n in candidates:
+                geoms = cmds.deformer(n, query=True, geometry=True) or []
+                if geoms:
+                    parents = cmds.listRelatives(geoms[0], parent=True, fullPath=True) or []
+                    sel_target = parents[0] if parents else geoms[0]
+                    cmds.select(sel_target, replace=True)
+                    chosen_dtype, chosen_node = dt, n
+                    break
+        if cmds.about(batch=True):
+            return chosen_node
         try:
-            mel.eval("ArtPaintWeightsTool;")
+            if mel.eval('exists "ArtPaintAttrToolOptions"'):
+                mel.eval("ArtPaintAttrToolOptions;")
+            else:
+                mel.eval('artAttrToolScript 3 "";')
+            if chosen_dtype and chosen_node:
+                try:
+                    mel.eval(
+                        'if (!`exists "artSetToolAndSelectAttr"`) source "artAttrCreateMenuItems.mel"; '
+                        'artSetToolAndSelectAttr("artAttrCtx", "{0}.{1}.weights");'.format(chosen_dtype, chosen_node)
+                    )
+                except Exception:
+                    pass
         except Exception as exc:
             cmds.warning(str(exc))
+        return chosen_node
 
     def createUISet(self):
         cmds.setParent(self._parentLayout)
