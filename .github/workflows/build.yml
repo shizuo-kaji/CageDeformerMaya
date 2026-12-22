@@ -193,18 +193,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${{ matrix.toolset }}" ]; then
+            set +u
             source /opt/rh/${{ matrix.toolset }}/enable
+            set -u
           fi
           eig="/tmp/eigen"
           mkdir -p "$eig"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
+          curl --retry 5 --retry-delay 3 -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
           yr="${{ matrix.maya }}"
           fname="Autodesk_Maya_${yr}_DEVKIT_Linux.tgz"
           [ "$yr" = "2018" ] && fname="Maya2018_DEVKIT_Linux.tgz"
           url="${DEVKIT_BASE}/devkit+${yr}/${fname}"
           dk="/tmp/maya_dk_${yr}"
           mkdir -p "$dk"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$url" | tar -xz -C "$dk"
+          curl --retry 5 --retry-delay 3 -fsSL "$url" | tar -xz -C "$dk"
           if [ -d "$dk/devkitBase/include" ]; then
             sdk="$dk/devkitBase"
           else
@@ -218,6 +220,7 @@ jobs:
             -DEIGEN3_INCLUDE_DIR="$eig/eigen-3.4.0" \
             -DMAYA_OUTPUT_DIR="$out"
           cmake --build "/tmp/build_${yr}" --config Release -j "$(nproc)"
+          rm -rf "$dk"
           for s in "$out"/*.so; do
             echo "=== Max symbol versions in $(basename "$s") ==="
             objdump -T "$s" 2>/dev/null | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -uV | tail -n 10 || true
@@ -275,18 +278,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${{ matrix.toolset }}" ]; then
+            set +u
             source /opt/rh/${{ matrix.toolset }}/enable
+            set -u
           fi
           eig="/tmp/eigen"
           mkdir -p "$eig"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
+          curl --retry 5 --retry-delay 3 -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
           yr="${{ matrix.maya }}"
           fname="Autodesk_Maya_${yr}_DEVKIT_Linux.tgz"
           [ "$yr" = "2018" ] && fname="Maya2018_DEVKIT_Linux.tgz"
           url="${DEVKIT_BASE}/devkit+${yr}/${fname}"
           dk="/tmp/maya_dk_${yr}"
           mkdir -p "$dk"
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$url" | tar -xz -C "$dk"
+          curl --retry 5 --retry-delay 3 -fsSL "$url" | tar -xz -C "$dk"
           if [ -d "$dk/devkitBase/include" ]; then
             sdk="$dk/devkitBase"
           else
@@ -300,6 +305,7 @@ jobs:
             -DEIGEN3_INCLUDE_DIR="$eig/eigen-3.4.0" \
             -DMAYA_OUTPUT_DIR="$out"
           cmake --build "/tmp/build_${yr}" --config Release -j "$(nproc)"
+          rm -rf "$dk"
           for s in "$out"/*.so; do
             echo "=== Max symbol versions in $(basename "$s") ==="
             objdump -T "$s" 2>/dev/null | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -uV | tail -n 10 || true
