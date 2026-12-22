@@ -14,6 +14,7 @@ Cage-based mesh deformers (`cageDeformer` and `cageDeformerARAP`) for Autodesk M
    - GitHub Actions CI builds binaries for **Windows (`.mll`, Maya 2018–2027)**, **macOS (`.bundle`, Maya 2019–2027; Universal `x86_64` + `arm64` for 2024+)**, and **Linux (`.so`, Maya 2018–2027)**.
    - Linux prebuilt `.so` binaries target EL8+ (glibc 2.28+, e.g., Rocky/RHEL 8/9, Ubuntu 20.04+); on older EL7 systems, build from source with `build.py`.
 2. Extract the ZIP and drag and drop `install.mel` into the Maya viewport.
+   - On Windows, extract to an ASCII-only folder path (spaces are supported, e.g. `C:/MayaPlugins/...`; Maya's module and Python plugin loaders on Windows do not load from paths containing non-ASCII characters).
    - Registers Maya versions (`2014`–`2027`) in a single `.mod` file, clears macOS Gatekeeper quarantine (`com.apple.quarantine`), adds a **Cage** button to the `KajiDeformers` shelf, and opens the bilingual (EN / 日本語) UI.
 3. Select a cage mesh first, Shift-select the target mesh, and click **Create cageDeformer** (or **Create cageDeformerARAP**).
    - Sample scenes (`examples/*.ma`) can be opened from the **Samples** menu in the UI.
@@ -24,6 +25,7 @@ Cage-based mesh deformers (`cageDeformer` and `cageDeformerARAP`) for Autodesk M
 1. [GitHub Releases](https://github.com/shizuo-kaji/CageDeformerMaya/releases/latest) から [**`CageDeformerMaya-all-platforms.zip`**](https://github.com/shizuo-kaji/CageDeformerMaya/releases/latest/download/CageDeformerMaya-all-platforms.zip) をダウンロードします（GitHub Actions CI が Windows `.mll` / macOS `.bundle` [2024+ Universal] / Linux `.so` をビルドして同梱）。
    - Linux 版バイナリ（`.so`）は EL8 以降（glibc 2.28+）を対象としています（EL7 環境では `build.py` でソースビルドしてください）。
 2. ZIP を展開し、`install.mel` を Maya のビューポートにドラッグ＆ドロップするとモジュールが登録されます（`Maya.env` の編集は不要で、macOS の検疫属性 `com.apple.quarantine` も解除されます）。
+   - Windows では非 ASCII 文字（日本語フォルダ名など）を含まないパスへ展開してください（スペースは可。例: `C:/MayaPlugins/...`）。
 3. 複数バージョンの Maya が 1 つの `.mod` ファイルに登録され、`KajiDeformers` シェルフのボタンから日英切替対応 UI（PyMEL 不要）を開けます。
    - サンプルシーン（`examples/*.ma`）は UI の **サンプル** メニューから開けます。
 - **注意（レストポーズ）**: ケージのバインド姿勢はシーンの初回評価時にメモリ上で計算されます。シーンの保存やバッチレンダリングの開始フレームはケージのレストポーズに合わせてください（レストケージ変更時は **再バインド** を実行）。

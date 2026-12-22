@@ -69,8 +69,15 @@ global proc kajiCageDeformer_install() {
     // Activate immediately, evict old version paths/modules, hot-unload old plugins, clear macOS quarantine
     string $pyPath = `substituteAllString $path "'" "\\'"`;
     string $pyOldPath = `substituteAllString $oldPath "'" "\\'"`;
-    string $pyCmd = "import os, sys, subprocess; import maya.cmds as cmds;\n";
+    string $pyCmd = "# -*- coding: latin-1 -*-\nimport os, sys, subprocess; import maya.cmds as cmds;\n";
     $pyCmd += "p='" + $pyPath + "'; oldp='" + $pyOldPath + "'; ver='" + $ver + "'; vmaj=ver.split('.')[0];\n";
+    $pyCmd += "_pdisp=p if (sys.version_info[0]>=3 or not isinstance(p,bytes)) else p.decode(sys.getfilesystemencoding() or 'utf-8','replace')\n";
+    $pyCmd += "if sys.platform=='win32' and any(ord(_c)>=128 for _c in _pdisp):\n";
+    $pyCmd += "    _amsg=(u'Warning: The folder path contains non-ASCII characters:\\n  '+_pdisp+u'\\nOn Windows, Maya will not load .mod modules or Python plugins from non-ASCII paths after restart.\\nPlease move this folder to an ASCII-only path (e.g. C:/MayaPlugins/CageDeformerMaya) and drop install.mel again.\\n\\n'\n";
+    $pyCmd += "           u'\\u8b66\\u544a: \\u5c55\\u958b\\u5148\\u30d1\\u30b9\\u306b\\u975e ASCII \\u6587\\u5b57\\uff08\\u65e5\\u672c\\u8a9e\\u306a\\u3069\\uff09\\u304c\\u542b\\u307e\\u308c\\u3066\\u3044\\u307e\\u3059:\\n  '+_pdisp+u'\\nWindows \\u7248 Maya \\u3067\\u306f\\u518d\\u8d77\\u52d5\\u5f8c\\u306e\\u30e2\\u30b8\\u30e5\\u30fc\\u30eb\\uff08.mod\\uff09\\u3084 Python \\u30d7\\u30e9\\u30b0\\u30a4\\u30f3\\u306e\\u8aad\\u307f\\u8fbc\\u307f\\u306b\\u5931\\u6557\\u3057\\u307e\\u3059\\u3002\\n\\u82f1\\u6570\\u5b57\\u306e\\u307f\\u306e\\u30d1\\u30b9\\uff08\\u4f8b: C:/MayaPlugins/CageDeformerMaya\\uff09\\u3078\\u79fb\\u52d5\\u3057\\u3066\\u304b\\u3089\\u3001\\u518d\\u5ea6 install.mel \\u3092\\u30c9\\u30ed\\u30c3\\u30d7\\u3057\\u3066\\u304f\\u3060\\u3055\\u3044\\u3002')\n";
+    $pyCmd += "    cmds.warning(_amsg)\n";
+    $pyCmd += "    if not cmds.about(batch=True):\n";
+    $pyCmd += "        cmds.confirmDialog(title='CageDeformerMaya', message=_amsg, button=['OK'])\n";
     $pyCmd += "def _np(x): return os.path.normcase(os.path.normpath(x)) if x else ''\n";
     $pyCmd += "def _under(x, root):\n";
     $pyCmd += "    nx=_np(x); nr=_np(root)\n";
