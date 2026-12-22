@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software in academic work, please cite the paper below."
+type: software
+title: "CageDeformerMaya"
+version: "0.3.0"
+authors:
+  - family-names: Kaji
+    given-names: Shizuo
+    orcid: "https://orcid.org/0000-0002-7856-6536"
+license: MIT
+repository-code: "https://github.com/shizuo-kaji/CageDeformerMaya"
+preferred-citation:
+  type: article
+  title: "A Concise Parametrization of Affine Transformation"
+  authors:
+    - family-names: Kaji
+      given-names: Shizuo
+      orcid: "https://orcid.org/0000-0002-7856-6536"
+    - family-names: Ochiai
+      given-names: Hiroyuki
+  journal: "SIAM Journal on Imaging Sciences"
+  volume: 9
+  issue: 3
+  start: 1355
+  end: 1373
+  year: 2016
+  doi: "10.1137/16M1056936"

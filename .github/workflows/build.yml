@@ -1,0 +1,359 @@
+name: Build & Release Maya Plugins
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Build full multi-version release matrix (Windows, macOS, Linux)"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Optional existing Git tag to publish the ZIP to (e.g. v0.3.0)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  MODULE_NAME: CageDeformerMaya
+  DEVKIT_BASE: https://autodesk-adn-transfer.s3-us-west-2.amazonaws.com/ADN+Extranet/M%26E/Maya
+  EIGEN_URL: https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
+
+jobs:
+  build-windows:
+    name: Windows Maya ${{ matrix.maya }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        maya: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.full_matrix || inputs.release_tag != ''))) && fromJSON('["2018","2019","2020","2022","2023","2024","2025","2026","2027"]') || fromJSON('["2024","2027"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Fetch Eigen 3.4.0 headers
+        shell: pwsh
+        run: |
+          $eigDir = "$env:RUNNER_TEMP\eigen"
+          New-Item -ItemType Directory -Force -Path $eigDir | Out-Null
+          curl.exe --retry 5 --retry-delay 3 --retry-all-errors -fsSL -o "$eigDir\eigen.tar.gz" "$env:EIGEN_URL"
+          tar -xzf "$eigDir\eigen.tar.gz" -C "$eigDir"
+          Remove-Item "$eigDir\eigen.tar.gz" -Force
+          "EIGEN3_DIR=$eigDir\eigen-3.4.0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Download Autodesk Maya ${{ matrix.maya }} Windows Devkit (headers + libs only)
+        shell: pwsh
+        run: |
+          $yr = "${{ matrix.maya }}"
+          $fname = if ($yr -eq "2018") { "Maya2018-DEVKIT_Windows.zip" } else { "Autodesk_Maya_${yr}_DEVKIT_Windows.zip" }
+          $url = "$env:DEVKIT_BASE/devkit+${yr}/$fname"
+          $dkDir = "$env:RUNNER_TEMP\maya_dk_$yr"
+          New-Item -ItemType Directory -Force -Path $dkDir | Out-Null
+          curl.exe --retry 5 --retry-delay 3 --retry-all-errors -fsSL -o "$dkDir\devkit.zip" "$url"
+          7z x "$dkDir\devkit.zip" -o"$dkDir" "devkitBase/include/maya/*" "devkitBase/lib/*.lib" -y > $null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed for Maya $yr" }
+          Remove-Item "$dkDir\devkit.zip" -Force
+          "MAYA_SDK=$dkDir\devkitBase" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure & Build (Release)
+        shell: pwsh
+        run: |
+          $yr = "${{ matrix.maya }}"
+          $out = "$env:RUNNER_TEMP\out\plug-ins\$yr"
+          cmake -S . -B "$env:RUNNER_TEMP\build_$yr" -A x64 `
+            -DMAYA_VERSION="$yr" `
+            -DMAYA_LOCATION="$env:MAYA_SDK" `
+            -DEIGEN3_INCLUDE_DIR="$env:EIGEN3_DIR" `
+            -DMAYA_OUTPUT_DIR="$out"
+          cmake --build "$env:RUNNER_TEMP\build_$yr" --config Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-maya-${{ matrix.maya }}
+          path: ${{ runner.temp }}/out/plug-ins/${{ matrix.maya }}/*.mll
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS Maya ${{ matrix.maya }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        maya: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.full_matrix || inputs.release_tag != ''))) && fromJSON('["2019","2020","2022","2023","2024","2025","2026","2027"]') || fromJSON('["2024","2027"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Fetch Eigen 3.4.0 headers
+        shell: bash
+        run: |
+          eig="${RUNNER_TEMP}/eigen"
+          mkdir -p "$eig"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
+          echo "EIGEN3_DIR=$eig/eigen-3.4.0" >> "$GITHUB_ENV"
+
+      - name: Mount Autodesk Maya ${{ matrix.maya }} macOS Devkit
+        shell: bash
+        run: |
+          yr="${{ matrix.maya }}"
+          url="${DEVKIT_BASE}/devkit+${yr}/Autodesk_Maya_${yr}_DEVKIT_Mac.dmg"
+          dmg="${RUNNER_TEMP}/maya_${yr}.dmg"
+          mnt="${RUNNER_TEMP}/maya_mnt_${yr}"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL -o "$dmg" "$url"
+          mkdir -p "$mnt"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
+          if [ -d "$mnt/devkitBase/include" ]; then
+            sdk="$mnt/devkitBase"
+          else
+            sdk="$mnt"
+          fi
+          echo "MAYA_MNT=$mnt" >> "$GITHUB_ENV"
+          echo "MAYA_SDK=$sdk" >> "$GITHUB_ENV"
+
+      - name: Configure & Build (Release)
+        shell: bash
+        run: |
+          yr="${{ matrix.maya }}"
+          if [ "$yr" -ge 2024 ]; then
+            archs="x86_64;arm64"
+          else
+            archs="x86_64"
+          fi
+          out="${RUNNER_TEMP}/out/plug-ins/${yr}"
+          if [ "$yr" -le 2022 ]; then
+            deploy_target="10.13"
+          elif [ "$yr" -eq 2023 ]; then
+            deploy_target="10.15"
+          else
+            deploy_target="11.0"
+          fi
+          cmake -S . -B "${RUNNER_TEMP}/build_${yr}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$archs" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$deploy_target" \
+            -DMAYA_VERSION="$yr" \
+            -DMAYA_LOCATION="$MAYA_SDK" \
+            -DEIGEN3_INCLUDE_DIR="$EIGEN3_DIR" \
+            -DMAYA_OUTPUT_DIR="$out"
+          cmake --build "${RUNNER_TEMP}/build_${yr}" --config Release -j 4
+          for b in "$out"/*.bundle; do
+            echo "=== otool -l $(basename "$b") (target $deploy_target) ==="
+            otool -l "$b" | grep -E "cmd LC_(BUILD_VERSION|VERSION_MIN_MACOSX|DYLD_CHAINED_FIXUPS)|minos|version" | head -n 12 || true
+          done
+
+      - name: Detach macOS Devkit DMG
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${MAYA_MNT:-}" ] && [ -d "$MAYA_MNT" ]; then
+            hdiutil detach "$MAYA_MNT" -force || true
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-maya-${{ matrix.maya }}
+          path: ${{ runner.temp }}/out/plug-ins/${{ matrix.maya }}/*.bundle
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux Maya ${{ matrix.maya }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - maya: "2024"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2027"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          dnf install -y curl tar gzip cmake make gcc-c++ ${{ matrix.toolset }}
+
+      - name: Fetch Eigen, Download Devkit & Build Maya ${{ matrix.maya }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.toolset }}" ]; then
+            source /opt/rh/${{ matrix.toolset }}/enable
+          fi
+          eig="/tmp/eigen"
+          mkdir -p "$eig"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
+          yr="${{ matrix.maya }}"
+          fname="Autodesk_Maya_${yr}_DEVKIT_Linux.tgz"
+          [ "$yr" = "2018" ] && fname="Maya2018_DEVKIT_Linux.tgz"
+          url="${DEVKIT_BASE}/devkit+${yr}/${fname}"
+          dk="/tmp/maya_dk_${yr}"
+          mkdir -p "$dk"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$url" | tar -xz -C "$dk"
+          if [ -d "$dk/devkitBase/include" ]; then
+            sdk="$dk/devkitBase"
+          else
+            sdk="$dk"
+          fi
+          out="${GITHUB_WORKSPACE}/dist_plugins/${yr}"
+          cmake -S . -B "/tmp/build_${yr}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_VERSION="$yr" \
+            -DMAYA_LOCATION="$sdk" \
+            -DEIGEN3_INCLUDE_DIR="$eig/eigen-3.4.0" \
+            -DMAYA_OUTPUT_DIR="$out"
+          cmake --build "/tmp/build_${yr}" --config Release -j "$(nproc)"
+          for s in "$out"/*.so; do
+            echo "=== Max symbol versions in $(basename "$s") ==="
+            objdump -T "$s" 2>/dev/null | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -uV | tail -n 10 || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-maya-${{ matrix.maya }}
+          path: dist_plugins/${{ matrix.maya }}/*.so
+          if-no-files-found: error
+
+  build-linux-release-extra:
+    name: Linux Maya ${{ matrix.maya }} (release)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.full_matrix || inputs.release_tag != ''))
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - maya: "2018"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2019"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2020"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2022"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2023"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2025"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+          - maya: "2026"
+            image: "quay.io/rockylinux/rockylinux:8"
+            toolset: "gcc-toolset-11"
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          dnf install -y curl tar gzip cmake make gcc-c++ ${{ matrix.toolset }}
+
+      - name: Fetch Eigen, Download Devkit & Build Maya ${{ matrix.maya }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.toolset }}" ]; then
+            source /opt/rh/${{ matrix.toolset }}/enable
+          fi
+          eig="/tmp/eigen"
+          mkdir -p "$eig"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$EIGEN_URL" | tar -xz -C "$eig"
+          yr="${{ matrix.maya }}"
+          fname="Autodesk_Maya_${yr}_DEVKIT_Linux.tgz"
+          [ "$yr" = "2018" ] && fname="Maya2018_DEVKIT_Linux.tgz"
+          url="${DEVKIT_BASE}/devkit+${yr}/${fname}"
+          dk="/tmp/maya_dk_${yr}"
+          mkdir -p "$dk"
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$url" | tar -xz -C "$dk"
+          if [ -d "$dk/devkitBase/include" ]; then
+            sdk="$dk/devkitBase"
+          else
+            sdk="$dk"
+          fi
+          out="${GITHUB_WORKSPACE}/dist_plugins/${yr}"
+          cmake -S . -B "/tmp/build_${yr}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_VERSION="$yr" \
+            -DMAYA_LOCATION="$sdk" \
+            -DEIGEN3_INCLUDE_DIR="$eig/eigen-3.4.0" \
+            -DMAYA_OUTPUT_DIR="$out"
+          cmake --build "/tmp/build_${yr}" --config Release -j "$(nproc)"
+          for s in "$out"/*.so; do
+            echo "=== Max symbol versions in $(basename "$s") ==="
+            objdump -T "$s" 2>/dev/null | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -uV | tail -n 10 || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-maya-${{ matrix.maya }}
+          path: dist_plugins/${{ matrix.maya }}/*.so
+          if-no-files-found: error
+
+  package:
+    name: Package all-platforms bundle
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.full_matrix || inputs.release_tag != ''))
+    needs: [build-windows, build-macos, build-linux, build-linux-release-extra]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded_artifacts
+
+      - name: Assemble release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v zip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip)
+          stage="pkg/${MODULE_NAME}"
+          mkdir -p "$stage/plug-ins"
+          cp -R install.mel scripts icons examples docs README.md LICENSE CITATION.cff "$stage/" 2>/dev/null || true
+          if [ -d plug-ins ]; then
+            cp -R plug-ins/* "$stage/plug-ins/" 2>/dev/null || true
+          fi
+          for dir in downloaded_artifacts/*-maya-*; do
+            [ -d "$dir" ] || continue
+            yr="${dir##*-maya-}"
+            mkdir -p "$stage/plug-ins/$yr"
+            cp -f "$dir"/* "$stage/plug-ins/$yr/"
+          done
+          (cd pkg && zip -r "../${MODULE_NAME}-all-platforms.zip" "${MODULE_NAME}")
+          ls -lh "${MODULE_NAME}-all-platforms.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MODULE_NAME }}-all-platforms
+          path: ${{ env.MODULE_NAME }}-all-platforms.zip
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: ${{ env.MODULE_NAME }}-all-platforms.zip
+          generate_release_notes: true

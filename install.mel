@@ -1,0 +1,170 @@
+// Drag and drop this file into the Autodesk Maya viewport to install or update CageDeformerMaya.
+// Compatible with Maya 2014 - 2027 (Windows, macOS, Linux).
+// Registers Maya module paths and shelf button.
+
+global proc kajiCageDeformer_locator() {}
+
+global proc kajiCageDeformer_install() {
+    string $what = `whatIs kajiCageDeformer_locator`;
+    string $norm = `fromNativePath $what`;
+    string $path = `match "[A-Za-z]:/.*$" $norm`;
+    if ($path == "") {
+        $path = `match "/.*$" $norm`;
+    }
+    $path = `substitute "/install\\.mel$" $path ""`;
+    string $mayaVer = `about -version`;
+    string $verParts[];
+    tokenize $mayaVer " " $verParts;
+    string $ver = $verParts[0];
+
+    string $userAppDir = `internalVar -userAppDir`;
+    string $modDir = $userAppDir + "modules/";
+    if (!`filetest -d $modDir`) {
+        sysFile -makeDir $modDir;
+    }
+    string $modPath = $modDir + "CageDeformerMaya.mod";
+
+    // Read previous install location (if updating) before overwriting .mod
+    string $oldPath = "";
+    if (`filetest -f $modPath`) {
+        int $rfh = `fopen $modPath "r"`;
+        if ($rfh != 0) {
+            string $firstLine = `fgetline $rfh`;
+            fclose $rfh;
+            $oldPath = `substitute "^.* 1\\.0 " $firstLine ""`;
+            $oldPath = `substitute "[\r\n]+$" $oldPath ""`;
+        }
+    }
+
+    string $allVers[] = {"2027","2026","2025","2024","2023","2022","2020","2019","2018","2017","2016","2015","2014"};
+    int $hasCurVer = 0;
+    for ($v in $allVers) {
+        if ($v == $ver) {
+            $hasCurVer = 1;
+            break;
+        }
+    }
+    if (!$hasCurVer && $ver != "") {
+        $allVers[size($allVers)] = $ver;
+    }
+
+    int $fh = `fopen $modPath "w"`;
+    if ($fh != 0) {
+        for ($v in $allVers) {
+            fprint $fh ("+ MAYAVERSION:" + $v + " CageDeformerMaya 1.0 " + $path + "\n");
+            fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins/" + $v + "\n");
+            fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins\n");
+            fprint $fh ("MAYA_SCRIPT_PATH +:= scripts\n");
+            fprint $fh ("PYTHONPATH +:= scripts\n");
+            fprint $fh ("XBMLANGPATH +:= icons\n\n");
+        }
+        fprint $fh ("+ CageDeformerMaya 1.0 " + $path + "\n");
+        fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins\n");
+        fprint $fh ("MAYA_SCRIPT_PATH +:= scripts\n");
+        fprint $fh ("PYTHONPATH +:= scripts\n");
+        fprint $fh ("XBMLANGPATH +:= icons\n");
+        fclose $fh;
+    }
+
+    // Activate immediately, evict old version paths/modules, hot-unload old plugins, clear macOS quarantine
+    string $pyPath = `substituteAllString $path "'" "\\'"`;
+    string $pyOldPath = `substituteAllString $oldPath "'" "\\'"`;
+    string $pyCmd = "import os, sys, subprocess; import maya.cmds as cmds;\n";
+    $pyCmd += "p='" + $pyPath + "'; oldp='" + $pyOldPath + "'; ver='" + $ver + "'; vmaj=ver.split('.')[0];\n";
+    $pyCmd += "def _np(x): return os.path.normcase(os.path.normpath(x)) if x else ''\n";
+    $pyCmd += "def _under(x, root):\n";
+    $pyCmd += "    nx=_np(x); nr=_np(root)\n";
+    $pyCmd += "    return bool(nx and nr and (nx==nr or nx.startswith(nr+os.sep)))\n";
+    $pyCmd += "if oldp and _np(oldp)!=_np(p):\n";
+    $pyCmd += "    sys.path[:] = [x for x in sys.path if not _under(x, oldp)]\n";
+    $pyCmd += "    for _env in ('MAYA_SCRIPT_PATH', 'MAYA_PLUG_IN_PATH'):\n";
+    $pyCmd += "        _vals = [x for x in os.environ.get(_env,'').split(os.pathsep) if x and not _under(x, oldp)]\n";
+    $pyCmd += "        os.environ[_env] = os.pathsep.join(_vals)\n";
+    $pyCmd += "sp=os.path.join(p,'scripts');\n";
+    $pyCmd += "if os.path.isdir(sp):\n";
+    $pyCmd += "    sys.path[:] = [x for x in sys.path if _np(x)!=_np(sp)]\n";
+    $pyCmd += "    sys.path.insert(0, sp)\n";
+    $pyCmd += "    msc=[x for x in os.environ.get('MAYA_SCRIPT_PATH','').split(os.pathsep) if x and _np(x)!=_np(sp)]\n";
+    $pyCmd += "    os.environ['MAYA_SCRIPT_PATH']=os.pathsep.join([sp]+msc)\n";
+    $pyCmd += "for _m in ['ui_cageDeformer']:\n";
+    $pyCmd += "    sys.modules.pop(_m, None)\n";
+    $pyCmd += "pi=os.path.join(p,'plug-ins');\n";
+    $pyCmd += "try:\n";
+    $pyCmd += "    if sys.platform=='darwin' and os.path.isdir(pi):\n";
+    $pyCmd += "        subprocess.call(['xattr','-dr','com.apple.quarantine',pi])\n";
+    $pyCmd += "except Exception:\n";
+    $pyCmd += "    pass\n";
+    $pyCmd += "cand=[];\n";
+    $pyCmd += "for d in (os.path.join(pi,ver), os.path.join(pi,vmaj), pi):\n";
+    $pyCmd += "    if os.path.isdir(d) and d not in cand: cand.append(d)\n";
+    $pyCmd += "cur=[x for x in os.environ.get('MAYA_PLUG_IN_PATH','').split(os.pathsep) if x and _np(x) not in [_np(d) for d in cand]]\n";
+    $pyCmd += "os.environ['MAYA_PLUG_IN_PATH']=os.pathsep.join(cand+cur);\n";
+    $pyCmd += "busy=[]; seen=set()\n";
+    $pyCmd += "for _pl in ['cageDeformer', 'cageDeformerARAP']:\n";
+    $pyCmd += "    try:\n";
+    $pyCmd += "        if not cmds.pluginInfo(_pl, query=True, loaded=True): continue\n";
+    $pyCmd += "        _lp = cmds.pluginInfo(_pl, query=True, path=True) or ''\n";
+    $pyCmd += "        _key = _np(_lp) or _pl\n";
+    $pyCmd += "        if _key in seen: continue\n";
+    $pyCmd += "        seen.add(_key)\n";
+    $pyCmd += "        _is_py = _pl.lower().endswith('.py') or _lp.lower().endswith('.py')\n";
+    $pyCmd += "        _need_reload = _is_py or (bool(_lp) and not _under(_lp, p))\n";
+    $pyCmd += "        if _need_reload:\n";
+    $pyCmd += "            if cmds.pluginInfo(_pl, query=True, unloadOk=True):\n";
+    $pyCmd += "                cmds.unloadPlugin(_pl)\n";
+    $pyCmd += "            else:\n";
+    $pyCmd += "                busy.append(_pl)\n";
+    $pyCmd += "    except Exception:\n";
+    $pyCmd += "        pass\n";
+    $pyCmd += "if busy:\n";
+    $pyCmd += "    _pd=p if (sys.version_info[0]>=3 or not isinstance(p,bytes)) else p.decode(sys.getfilesystemencoding() or 'utf-8','replace')\n";
+    $pyCmd += "    bmsg=(u'Updated CageDeformerMaya module path to:\\n  '+_pd+u'\\nPlugin(s) currently in use in the open scene ('+u', '.join(busy)+u') will switch to the new binary after restarting Maya.\\n\\n'\n";
+    $pyCmd += "          u'CageDeformerMaya \\u306e\\u30e2\\u30b8\\u30e5\\u30fc\\u30eb\\u53c2\\u7167\\u5148\\u3092\\u66f4\\u65b0\\u3057\\u307e\\u3057\\u305f:\\n  '+_pd+u'\\n\\u73fe\\u5728\\u306e\\u30b7\\u30fc\\u30f3\\u3067\\u4f7f\\u7528\\u4e2d\\u306e\\u30d7\\u30e9\\u30b0\\u30a4\\u30f3 ('+u', '.join(busy)+u') \\u306f Maya \\u306e\\u518d\\u8d77\\u52d5\\u5f8c\\u306b\\u65b0\\u3057\\u3044\\u30d0\\u30a4\\u30ca\\u30ea\\u3078\\u5207\\u308a\\u66ff\\u308f\\u308a\\u307e\\u3059\\u3002')\n";
+    $pyCmd += "    cmds.warning(bmsg)\n";
+    $pyCmd += "    if not cmds.about(batch=True):\n";
+    $pyCmd += "        cmds.confirmDialog(title='CageDeformerMaya', message=bmsg, button=['OK'])\n";
+    $pyCmd += "ext='.mll' if sys.platform=='win32' else ('.bundle' if sys.platform=='darwin' else '.so');\n";
+    $pyCmd += "pname='cageDeformer'+ext;\n";
+    $pyCmd += "if not any(os.path.isfile(os.path.join(d,pname)) for d in cand):\n";
+    $pyCmd += "    osn='Windows' if sys.platform=='win32' else ('macOS' if sys.platform=='darwin' else 'Linux');\n";
+    $pyCmd += "    msg=(u'Prebuilt binary ('+pname+u') for Maya '+vmaj+u' ('+osn+u') was not found in plug-ins/'+vmaj+u'/.\\n'\n";
+    $pyCmd += "         u'Please download CageDeformerMaya-all-platforms.zip from GitHub Releases.\\n\\n'\n";
+    $pyCmd += "         u'Maya '+vmaj+u' ('+osn+u')'+u' \\u7528\\u306e\\u30d3\\u30eb\\u30c9\\u6e08\\u307f\\u30d0\\u30a4\\u30ca\\u30ea ('+pname+u') \\u304c\\u898b\\u3064\\u304b\\u308a\\u307e\\u305b\\u3093\\u3067\\u3057\\u305f\\u3002\\n'\n";
+    $pyCmd += "         u'GitHub Releases \\u304b\\u3089 CageDeformerMaya-all-platforms.zip \\u3092\\u30c0\\u30a6\\u30f3\\u30ed\\u30fc\\u30c9\\u3057\\u3066\\u4f7f\\u7528\\u3057\\u3066\\u304f\\u3060\\u3055\\u3044\\uff08C++\\u30d3\\u30eb\\u30c9\\u4e0d\\u8981\\uff09\\u3002')\n";
+    $pyCmd += "    cmds.warning(msg)\n";
+    $pyCmd += "    if not cmds.about(batch=True):\n";
+    $pyCmd += "        cmds.confirmDialog(title='CageDeformerMaya', message=msg, button=['OK'])\n";
+    python($pyCmd);
+
+    // Add or update shelf button on KajiDeformers shelf (GUI mode only)
+    if (!`about -batch`) {
+        global string $gShelfTopLevel;
+        if (`tabLayout -exists $gShelfTopLevel`) {
+            string $shelfName = "KajiDeformers";
+            if (!`shelfLayout -exists $shelfName`) {
+                addNewShelfTab $shelfName;
+            }
+            string $existing[] = `shelfLayout -query -childArray $shelfName`;
+            for ($btn in $existing) {
+                if (`shelfButton -exists $btn` && `shelfButton -query -annotation $btn` == "Launch Cage Deformer UI") {
+                    deleteUI $btn;
+                }
+            }
+            string $iconPath = $path + "/icons/cageDeformer.svg";
+            if (!`filetest -f $iconPath`) {
+                $iconPath = "pythonFamily.png";
+            }
+            shelfButton
+                -parent $shelfName
+                -label "Cage"
+                -annotation "Launch Cage Deformer UI"
+                -image $iconPath
+                -sourceType "python"
+                -command "import ui_cageDeformer as ui; ui.UI_CageDeformer()";
+        }
+        python("import ui_cageDeformer as ui; ui.UI_CageDeformer()");
+    }
+    print ("Installed CageDeformerMaya module -> " + $modPath + "\n");
+}
+
+kajiCageDeformer_install();
