@@ -26,6 +26,7 @@
 #define WM_INV_DISTANCE 0
 #define WM_CUTOFF_DISTANCE 1
 #define WM_DRAW 2
+#define WM_GAUSSIAN 3
 #define WM_HARMONIC 16
 #define WM_HARMONIC_ARAP 16
 #define WM_HARMONIC_COTAN 17

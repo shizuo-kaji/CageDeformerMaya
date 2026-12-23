@@ -55,7 +55,7 @@ public:
     inline int ARAPprecompute();
     inline void ARAPSolve(const std::vector<Matrix4d>& targetMat);
     inline void harmonicSolve();
-    inline int cotanPrecompute();
+    inline int cotanPrecompute(bool areaWeightedMass = false);
     inline void computeTetMatrixInverse();
 };
 
@@ -147,13 +147,14 @@ inline void Laplacian::harmonicSolve() {
     Sol = solver.solve(G);
 }
 
-inline int Laplacian::cotanPrecompute() {
+inline int Laplacian::cotanPrecompute(bool areaWeightedMass) {
     if (dim <= 0 || numTet <= 0) {
         MGlobal::displayWarning("Mesh has no valid triangles for cotan Laplacian.");
         return ERROR_ARAP_PRECOMPUTE;
     }
     std::vector<T> tripletListMat;
     tripletListMat.reserve(static_cast<size_t>(numTet) * 9);
+    std::vector<double> vertexArea(dim, 0.0);
     for (int i = 0; i < numTet; i++) {
         Vector3d l[3];
         l[0] << tetMatrix[i](2, 0) - tetMatrix[i](1, 0),
@@ -167,10 +168,13 @@ inline int Laplacian::cotanPrecompute() {
                 tetMatrix[i](1, 2) - tetMatrix[i](0, 2);
         const double area2 = l[1].cross(l[2]).norm();
         if (area2 < 1e-15) continue;
-        const double w = tetWeight[i] / area2;
+        // Cotangent stiffness entries are always scale-invariant (1 / area2).
+        const double w = 1.0 / area2;
+        const double triBaryArea = (area2 * 0.5) / 3.0;
         for (int j = 0; j < 3; j++) {
             int j1 = (j + 1) % 3;
             int j2 = (j + 2) % 3;
+            vertexArea[tetList[4 * i + j]] += triBaryArea;
             tripletListMat.push_back(T(tetList[4 * i + j], tetList[4 * i + j],   w * l[j].dot(l[j1] + l[j2])));
             tripletListMat.push_back(T(tetList[4 * i + j], tetList[4 * i + j1], -w * l[j].dot(l[j1])));
             tripletListMat.push_back(T(tetList[4 * i + j], tetList[4 * i + j2], -w * l[j].dot(l[j2])));
@@ -191,7 +195,27 @@ inline int Laplacian::cotanPrecompute() {
     constraintMat.resize(dim, numConstraints);
     constraintMat.setZero();
     constraintMat.setFromTriplets(tripletListC.begin(), tripletListC.end());
-    SpMat mat = laplacian.transpose() * laplacian;
+    SpMat mat;
+    if (areaWeightedMass) {
+        double sumArea = 0.0;
+        for (int i = 0; i < dim; i++) sumArea += vertexArea[i];
+        const double meanArea = sumArea / static_cast<double>(std::max(1, dim));
+        if (meanArea > 1e-18) {
+            std::vector<T> mInvTrips;
+            mInvTrips.reserve(dim);
+            const double floorArea = 1e-4 * meanArea;
+            for (int i = 0; i < dim; i++) {
+                mInvTrips.push_back(T(i, i, meanArea / std::max(vertexArea[i], floorArea)));
+            }
+            SpMat mInv(dim, dim);
+            mInv.setFromTriplets(mInvTrips.begin(), mInvTrips.end());
+            mat = laplacian.transpose() * mInv * laplacian;
+        } else {
+            mat = laplacian.transpose() * laplacian;
+        }
+    } else {
+        mat = laplacian.transpose() * laplacian;
+    }
     if (numConstraints > 0) {
         SpMat F(numConstraints, dim);
         F.setFromTriplets(tripletListF.begin(), tripletListF.end());

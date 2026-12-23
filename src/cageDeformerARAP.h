@@ -70,8 +70,13 @@ public:
     static MObject aAreaWeighted;
     static MObject aNeighbourWeighting;
     static MObject aPositiveWeight;
+    static MObject aWeightSmoothness;
+    static MObject aAlgorithmVersion;
+    static MObject aRestCagePoints;
+    static MObject aRestGeomMatrix;
 
 private:
+    bool lastUsedPersistedRest = false;
     std::vector<Vector3d> initCagePts;
     std::vector<int> initCageFaceListSym, initCageFaceCountSym;
     std::vector<int> initCageFaceListNoSym, initCageFaceCountNoSym;
@@ -95,8 +100,11 @@ private:
         int numCageTet = 0;
         short isError = 0;
         std::vector<std::vector<double>> w;
+        std::vector<double> mlsCoverage;
+        std::vector<Vector3d> tetCenter;
         std::vector<Matrix4d> cageMatrixI;
         std::vector<int> cageFaceList;
+        std::vector<Vector3d> cageTetCenter;
         std::vector<int> cageTetList;
         std::vector<edge> cageEdgeList;
         std::vector<vertex> cageVertexList;

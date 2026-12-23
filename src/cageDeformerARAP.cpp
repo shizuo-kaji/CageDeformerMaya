@@ -42,6 +42,10 @@ MObject CageDeformerARAPNode::aNormaliseWeight;
 MObject CageDeformerARAPNode::aAreaWeighted;
 MObject CageDeformerARAPNode::aNeighbourWeighting;
 MObject CageDeformerARAPNode::aPositiveWeight;
+MObject CageDeformerARAPNode::aWeightSmoothness;
+MObject CageDeformerARAPNode::aAlgorithmVersion;
+MObject CageDeformerARAPNode::aRestCagePoints;
+MObject CageDeformerARAPNode::aRestGeomMatrix;
 
 void* CageDeformerARAPNode::creator() { return new CageDeformerARAPNode; }
 
@@ -73,6 +77,9 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
     bool symmetricFace = data.inputValue(aSymmetricFace).asBool();
     bool normaliseTet = data.inputValue(aNormaliseTet).asBool();
     double normExponent = data.inputValue(aNormExponent).asDouble();
+    double weightSmoothness = std::max(0.0, data.inputValue(aWeightSmoothness).asDouble());
+    short algorithmVersion = data.inputValue(aAlgorithmVersion).asShort();
+    const bool modern = (algorithmVersion >= 1);
     bool areaWeighted = data.inputValue(aAreaWeighted).asBool();
     short cageMode = data.inputValue(aCageMode).asShort();
     int rebindVal = data.inputValue(aRebindCage).asInt();
@@ -97,12 +104,42 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
         cagePts[i] << cagePoints[i].x, cagePoints[i].y, cagePoints[i].z;
     }
 
+    // Check optional persisted restCagePoints (enables undoable Rebind & saved-posed-scene reopen)
+    bool hasPersistedRest = false;
+    std::vector<Vector3d> restPtsFromAttr;
+    MObject oRestPts = data.inputValue(aRestCagePoints).data();
+    if (!oRestPts.isNull()) {
+        MFnPointArrayData fnRest(oRestPts, &status);
+        if (status && static_cast<int>(fnRest.length()) == numCagePts) {
+            hasPersistedRest = true;
+            MPointArray rArr = fnRest.array();
+            restPtsFromAttr.resize(numCagePts);
+            for (int i = 0; i < numCagePts; ++i) {
+                restPtsFromAttr[i] << rArr[i].x, rArr[i].y, rArr[i].z;
+            }
+        }
+    }
+    bool persistedContentChanged = (hasPersistedRest != lastUsedPersistedRest);
+    if (hasPersistedRest && !persistedContentChanged) {
+        if (static_cast<int>(initCagePts.size()) != numCagePts) {
+            persistedContentChanged = true;
+        } else {
+            for (int i = 0; i < numCagePts; ++i) {
+                if ((initCagePts[i] - restPtsFromAttr[i]).squaredNorm() > 1e-20) {
+                    persistedContentChanged = true;
+                    break;
+                }
+            }
+        }
+    }
+
     bool rebindTriggered = (rebindVal != lastRebindVal);
-    bool arap_flag = rebindTriggered ||
+    bool arap_flag = rebindTriggered || persistedContentChanged ||
                      (static_cast<int>(initCagePts.size()) != numCagePts) ||
                      (initCageNumPolygons != numCagePolys);
     if (arap_flag) {
-        initCagePts = cagePts;
+        initCagePts = hasPersistedRest ? restPtsFromAttr : cagePts;
+        lastUsedPersistedRest = hasPersistedRest;
         initCageNumPolygons = numCagePolys;
         lastRebindVal = rebindVal;
         ++cageBindGen;
@@ -127,13 +164,17 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
     BlendAff& B = gs.B;
     Laplacian& mesh = gs.mesh;
     B.rotationConsistency = rotationConsistencyVal;
+    B.modernMode = modern;
     mesh.transWeight = transWeightVal;
     Distance& D = gs.D;
     int& numCageTet = gs.numCageTet;
     short& isError = gs.isError;
     auto& w = gs.w;
+    auto& mlsCoverage = gs.mlsCoverage;
+    auto& tetCenter = gs.tetCenter;
     auto& cageMatrixI = gs.cageMatrixI;
     auto& cageFaceList = gs.cageFaceList;
+    auto& cageTetCenter = gs.cageTetCenter;
     auto& cageTetList = gs.cageTetList;
     auto& cageEdgeList = gs.cageEdgeList;
     auto& cageVertexList = gs.cageVertexList;
@@ -152,8 +193,18 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
     auto& Q = gs.Q;
     auto& dummy_weight = gs.dummy_weight;
 
+    MMatrix bindLocalToWorld = localToWorldMatrix;
+    if (hasPersistedRest) {
+        MArrayDataHandle hRestMat = data.inputArrayValue(aRestGeomMatrix);
+        if (hRestMat.jumpToElement(mIndex) == MS::kSuccess) {
+            bindLocalToWorld = hRestMat.inputValue().asMatrix();
+        } else {
+            bindLocalToWorld = MMatrix::identity;
+        }
+    }
+
     const bool targetCountChanged = (numPts != gs.initNumPts);
-    const bool transformChanged = !gs.hasPrevTransform || !(gs.prevLocalToWorld == localToWorldMatrix);
+    const bool transformChanged = !gs.hasPrevTransform || !(gs.prevLocalToWorld == bindLocalToWorld);
     const MMatrix worldToLocal = localToWorldMatrix.inverse();
 
     std::vector<double> vWeights(numPts, static_cast<double>(env));
@@ -164,17 +215,11 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
     if (gs.appliedArapGen != arapGen || gs.appliedCageBindGen != cageBindGen ||
         targetCountChanged || transformChanged) {
         isError = 0;
-        gs.initNumPts = numPts;
-        gs.prevLocalToWorld = localToWorldMatrix;
-        gs.hasPrevTransform = true;
-        gs.appliedArapGen = arapGen;
-        gs.appliedCageBindGen = cageBindGen;
         pts.resize(numPts);
         for (int j = 0; j < numPts; j++) {
-            MPoint wp = Mpts[j] * localToWorldMatrix;
+            MPoint wp = Mpts[j] * bindLocalToWorld;
             pts[j] << wp.x, wp.y, wp.z;
         }
-        std::vector<Vector3d> tetCenter;
         int dim = getMeshData(data, input, inputGeom, mIndex, tetMode, pts, mesh.tetList, faceList, edgeList, vertexList, mesh.tetMatrix, mesh.tetWeight);
         if (dim <= 0) {
             isError = ERROR_ARAP_PRECOMPUTE;
@@ -207,6 +252,7 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
             makeTetList(cageMode, numCagePts, cageFaceList, cageEdgeList, cageVertexList, cageTetList);
             makeTetMatrix(cageMode, initCagePts, cageTetList, cageFaceList, cageEdgeList,
                           cageVertexList, initCageMatrix, cageTetWeight, normaliseTet);
+            makeTetCenterList(cageMode, initCagePts, cageTetList, cageTetCenter);
             numCageTet = static_cast<int>(cageTetList.size() / 4);
             cageMatrixI.resize(numCageTet);
             for (int i = 0; i < numCageTet; i++) {
@@ -221,6 +267,7 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
         } else {
             cageFaceList = initCageFaceListNoSym;
             cageFaceCount = initCageFaceCountNoSym;
+            cageTetCenter = initCagePts;
             numCageTet = numCagePts;
         }
 
@@ -234,15 +281,17 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
         }
 
         D.setNum(numCageTet, numPts, mesh.numTet);
-        D.computeCageDistPts(cageMode, pts, initCagePts, cageTetList);
-        D.computeCageDistTet(cageMode, tetCenter, initCagePts, cageTetList);
+        D.computeCageDistPts(cageMode, pts, initCagePts, cageTetList, modern);
+        D.computeCageDistTet(cageMode, tetCenter, initCagePts, cageTetList, modern);
         D.findClosestPts();
         D.findClosestTet();
 
+        std::vector<double> tetAlpha(numCageTet, 1.0);
         if (cageMode == TM_FACE) {
             for (int i = 0; i < numCageTet; i++) {
                 if (i < static_cast<int>(cageFaceCount.size()) && cageFaceCount[i] > 0) {
                     cageTetWeight[i] /= cageFaceCount[i];
+                    tetAlpha[i] = 1.0 / static_cast<double>(cageFaceCount[i]);
                 }
             }
         } else if (cageMode == TM_EDGE) {
@@ -251,6 +300,7 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
                     int fi = cageEdgeList[i].faces[k];
                     if (fi >= 0 && fi < static_cast<int>(cageFaceCount.size()) && cageFaceCount[fi] > 0) {
                         cageTetWeight[2 * i + k] /= cageFaceCount[fi];
+                        tetAlpha[2 * i + k] = 0.5 / static_cast<double>(cageFaceCount[fi]);
                     }
                 }
             }
@@ -261,6 +311,7 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
                 for (int k = 0; k < nTri; k++) {
                     if (nTri > 0 && cur < numCageTet) {
                         cageTetWeight[cur] /= nTri;
+                        tetAlpha[cur] = 1.0 / static_cast<double>(nTri);
                     }
                     cur++;
                 }
@@ -268,23 +319,87 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
         } else {
             cageTetWeight.assign(numCageTet, 1.0);
         }
+        if (modern && areaWeighted) {
+            double sumA = 0.0;
+            int countA = 0;
+            for (int i = 0; i < numCageTet; ++i) {
+                if (cageTetWeight[i] > 0.0 && std::isfinite(cageTetWeight[i])) {
+                    sumA += cageTetWeight[i];
+                    ++countA;
+                }
+            }
+            if (countA > 0 && sumA > 1e-300) {
+                const double invMean = static_cast<double>(countA) / sumA;
+                for (int i = 0; i < numCageTet; ++i) {
+                    cageTetWeight[i] *= invMean;
+                }
+            }
+        }
 
-        constraint.resize(3 * numCageTet);
+        constraint.clear();
         std::vector<double> strength(numCageTet);
         for (int i = 0; i < numCageTet; i++) {
             strength[i] = constraintWeight * cageTetWeight[i];
-            int ct = D.closestTet[i];
-            constraint[3 * i]     = T(i, mesh.tetList[4 * ct], strength[i]);
-            constraint[3 * i + 1] = T(i, mesh.tetList[4 * ct + 1], strength[i]);
-            constraint[3 * i + 2] = T(i, mesh.tetList[4 * ct + 2], strength[i]);
         }
         if (constraintMode == CONSTRAINT_NEIGHBOUR) {
             for (int i = 0; i < numCageTet; i++) {
-                for (int j = 0; j < numPts; j++) {
-                    if (D.distPts[i][j] < constraintRadius) {
-                        constraint.push_back(T(i, j, strength[i] * std::pow((constraintRadius - D.distPts[i][j]) / constraintRadius, normExponent)));
+                const int cp = D.closestPts[i];
+                const int ct = D.closestTet[i];
+                if (cp < 0 && ct < 0) continue;
+                if (!modern) {
+                    bool any = false;
+                    for (int j = 0; j < numPts; j++) {
+                        if (constraintRadius > 1e-12 && D.distPts[i][j] <= constraintRadius) {
+                            double wv = strength[i] * std::pow(1.0 - D.distPts[i][j] / constraintRadius, normExponent);
+                            constraint.push_back(T(i, j, wv));
+                            any = true;
+                        }
+                    }
+                    if (!any && ct >= 0) {
+                        constraint.push_back(T(i, mesh.tetList[4 * ct], strength[i]));
+                        constraint.push_back(T(i, mesh.tetList[4 * ct + 1], strength[i]));
+                        constraint.push_back(T(i, mesh.tetList[4 * ct + 2], strength[i]));
+                    }
+                    continue;
+                }
+                double d_min = (cp >= 0) ? D.distPts[i][cp] : HUGE_VAL;
+                std::vector<std::pair<int, double>> patch;
+                double patchSum = 0.0;
+                if (std::isfinite(d_min) && constraintRadius > 1e-12) {
+                    double r_sq = constraintRadius * constraintRadius;
+                    for (int j = 0; j < numPts; j++) {
+                        double d = D.distPts[i][j];
+                        double d2_ex = std::max(0.0, d * d - d_min * d_min);
+                        if (d2_ex <= r_sq) {
+                            double q = 1.0 - d2_ex / r_sq;
+                            double phi = q * q;
+                            if (phi > 1e-12) {
+                                patch.push_back(std::make_pair(j, phi));
+                                patchSum += phi;
+                            }
+                        }
                     }
                 }
+                if (patch.empty() || patchSum <= 1e-12) {
+                    if (ct >= 0) {
+                        constraint.push_back(T(i, mesh.tetList[4 * ct], strength[i] / 3.0));
+                        constraint.push_back(T(i, mesh.tetList[4 * ct + 1], strength[i] / 3.0));
+                        constraint.push_back(T(i, mesh.tetList[4 * ct + 2], strength[i] / 3.0));
+                    }
+                } else {
+                    for (size_t k = 0; k < patch.size(); ++k) {
+                        constraint.push_back(T(i, patch[k].first, strength[i] * (patch[k].second / patchSum)));
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < numCageTet; i++) {
+                int ct = D.closestTet[i];
+                if (ct < 0) continue;
+                const double sFace = modern ? (strength[i] / 3.0) : strength[i];
+                constraint.push_back(T(i, mesh.tetList[4 * ct], sFace));
+                constraint.push_back(T(i, mesh.tetList[4 * ct + 1], sFace));
+                constraint.push_back(T(i, mesh.tetList[4 * ct + 2], sFace));
             }
         }
         int numConstraint = static_cast<int>(constraint.size());
@@ -294,24 +409,63 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
             mesh.constraintWeight[cur] = std::make_pair(constraint[cur].col(), constraint[cur].value());
         }
 
+        std::vector<double> sigmaTet, sigmaPts;
+        Distance::computeSofteningRadii(tetCenter, cageTetCenter, weightSmoothness, sigmaTet);
+        Distance::computeSofteningRadii(pts, cageTetCenter, weightSmoothness, sigmaPts);
+
         w.resize(mesh.numTet);
+        mlsCoverage.assign(mesh.numTet, 1.0);
         for (int j = 0; j < mesh.numTet; j++) {
             w[j].assign(numCageTet, 0.0);
         }
         if (weightMode == WM_INV_DISTANCE) {
             for (int j = 0; j < mesh.numTet; j++) {
                 for (int i = 0; i < numCageTet; i++) {
-                    double d = std::max(D.distTet[i][j], 1e-8);
+                    double d = std::sqrt(D.distTet[i][j] * D.distTet[i][j] + sigmaTet[i] * sigmaTet[i]);
+                    d = std::max(d, 1e-8);
                     w[j][i] = cageTetWeight[i] / std::pow(d, normExponent);
                 }
             }
         } else if (weightMode == WM_CUTOFF_DISTANCE) {
             double delta = (cageMode & CM_MLS) ? 1e-12 : 0.0;
+            const double p_exp = std::max(normExponent, 0.1);
+            std::vector<double> phiRow(numCageTet, 0.0);
+            bool normaliseWeight = data.inputValue(aNormaliseWeight).asBool();
             for (int j = 0; j < mesh.numTet; j++) {
                 for (int i = 0; i < numCageTet; i++) {
-                    w[j][i] = (D.distTet[i][j] > effectRadius)
-                        ? delta
-                        : cageTetWeight[i] * std::pow((effectRadius - D.distTet[i][j]) / effectRadius, normExponent);
+                    if (D.distTet[i][j] >= effectRadius) {
+                        phiRow[i] = 0.0;
+                        w[j][i] = delta;
+                    } else {
+                        double u = D.distTet[i][j] / effectRadius;
+                        double phi = modern ? std::pow(1.0 - u * u, p_exp) : std::pow(1.0 - u, p_exp);
+                        phiRow[i] = phi;
+                        w[j][i] = delta + cageTetWeight[i] * phi;
+                    }
+                }
+                if (modern) {
+                    if (cageMode & CM_MLS) {
+                        std::vector<double> tmpW;
+                        mlsCoverage[j] = Distance::normaliseCoverage(NM_LINEAR, phiRow, cageTetWeight, tetAlpha, tmpW);
+                    } else {
+                        Distance::normaliseCoverage(normaliseWeight ? NM_LINEAR : NM_NONE, phiRow, cageTetWeight, tetAlpha, w[j]);
+                    }
+                }
+            }
+        } else if (weightMode == WM_GAUSSIAN) {
+            double delta = (cageMode & CM_MLS) ? 1e-12 : 0.0;
+            const double g_exp = 2.0 * std::max(normExponent * 0.5, 0.1);
+            std::vector<double> phiRow(numCageTet, 0.0);
+            bool normaliseWeight = data.inputValue(aNormaliseWeight).asBool();
+            for (int j = 0; j < mesh.numTet; j++) {
+                for (int i = 0; i < numCageTet; i++) {
+                    double u = D.distTet[i][j] / effectRadius;
+                    double phi = std::exp(-g_exp * u * u);
+                    phiRow[i] = phi;
+                    w[j][i] = delta + cageTetWeight[i] * phi;
+                }
+                if (modern && !(cageMode & CM_MLS)) {
+                    Distance::normaliseCoverage(normaliseWeight ? NM_LINEAR : NM_NONE, phiRow, cageTetWeight, tetAlpha, w[j]);
                 }
             }
         } else if (weightMode & WM_HARMONIC) {
@@ -322,16 +476,47 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
                 return MS::kFailure;
             }
             harmonicWeighting.numTet = static_cast<int>(harmonicWeighting.tetList.size() / 4);
-            std::vector<T> weightConstraint(numCageTet);
+            std::vector<T> weightConstraint;
+            bool useNbrBand = data.inputValue(aNeighbourWeighting).asBool();
             for (int i = 0; i < numCageTet; i++) {
-                weightConstraint[i] = T(i, D.closestPts[i], cageTetWeight[i]);
-            }
-            if (data.inputValue(aNeighbourWeighting).asBool()) {
-                for (int i = 0; i < numCageTet; i++) {
-                    for (int j = 0; j < numPts; j++) {
-                        if (D.distPts[i][j] < effectRadius) {
-                            weightConstraint.push_back(T(i, j, cageTetWeight[i]));
+                const int cp = D.closestPts[i];
+                if (cp < 0) continue;
+                double d_min = D.distPts[i][cp];
+                if (!modern) {
+                    if (useNbrBand && effectRadius > 1e-12) {
+                        for (int j = 0; j < numPts; j++) {
+                            if (D.distPts[i][j] <= effectRadius) {
+                                weightConstraint.push_back(T(i, j, cageTetWeight[i]));
+                            }
                         }
+                    } else {
+                        weightConstraint.push_back(T(i, cp, cageTetWeight[i]));
+                    }
+                    continue;
+                }
+                double r_band = useNbrBand ? std::max(effectRadius, 1e-8) : std::max(sigmaPts[i], 1e-8);
+                double r_sq = r_band * r_band;
+                std::vector<std::pair<int, double>> patch;
+                double patchSum = 0.0;
+                if (std::isfinite(d_min)) {
+                    for (int j = 0; j < numPts; j++) {
+                        double d = D.distPts[i][j];
+                        double d2_ex = std::max(0.0, d * d - d_min * d_min);
+                        if (d2_ex <= r_sq) {
+                            double q = 1.0 - d2_ex / r_sq;
+                            double w_pin = q * q;
+                            if (w_pin > 1e-12) {
+                                patch.push_back(std::make_pair(j, w_pin));
+                                patchSum += w_pin;
+                            }
+                        }
+                    }
+                }
+                if (patch.empty() || patchSum <= 1e-12) {
+                    weightConstraint.push_back(T(i, cp, cageTetWeight[i]));
+                } else {
+                    for (size_t k = 0; k < patch.size(); ++k) {
+                        weightConstraint.push_back(T(i, patch[k].first, cageTetWeight[i] * (patch[k].second / patchSum)));
                     }
                 }
             }
@@ -340,21 +525,22 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
             harmonicWeighting.constraintVal.resize(numWC, numCageTet);
             harmonicWeighting.constraintVal.setZero();
             for (int i = 0; i < numWC; i++) {
-                harmonicWeighting.constraintVal(i, weightConstraint[i].row()) = weightConstraint[i].value();
+                harmonicWeighting.constraintVal(i, weightConstraint[i].row()) = 1.0;
                 harmonicWeighting.constraintWeight[i] = std::make_pair(weightConstraint[i].col(), weightConstraint[i].value());
             }
             if (!areaWeighted) {
                 harmonicWeighting.tetWeight.assign(harmonicWeighting.numTet, 1.0);
             }
+            int wErr = 0;
             if (weightMode == WM_HARMONIC_ARAP) {
                 harmonicWeighting.computeTetMatrixInverse();
                 harmonicWeighting.dim = numPts + harmonicWeighting.numTet;
-                isError = static_cast<short>(harmonicWeighting.ARAPprecompute());
+                wErr = harmonicWeighting.ARAPprecompute();
             } else {
                 harmonicWeighting.dim = numPts;
-                isError = static_cast<short>(harmonicWeighting.cotanPrecompute());
+                wErr = harmonicWeighting.cotanPrecompute(areaWeighted);
             }
-            if (isError > 0) return MS::kFailure;
+            if (wErr > 0) return MS::kFailure;
             std::vector<std::vector<double>> w_tet(numCageTet);
             harmonicWeighting.harmonicSolve();
             for (int i = 0; i < numCageTet; i++) {
@@ -372,17 +558,27 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
                 }
             }
         }
+        bool alreadyNormalizedCoverage = modern && (weightMode == WM_CUTOFF_DISTANCE || weightMode == WM_GAUSSIAN) && !(cageMode & CM_MLS);
         bool normaliseWeight = data.inputValue(aNormaliseWeight).asBool();
-        for (int j = 0; j < mesh.numTet; j++) {
-            double sum = std::accumulate(w[j].begin(), w[j].end(), 0.0);
-            if ((sum > 1.0 || normaliseWeight || (cageMode & CM_MLS)) && std::abs(sum) > 1e-15) {
-                for (int i = 0; i < numCageTet; i++) {
-                    w[j][i] /= sum;
+        if (!alreadyNormalizedCoverage) {
+            for (int j = 0; j < mesh.numTet; j++) {
+                double sum = std::accumulate(w[j].begin(), w[j].end(), 0.0);
+                if ((sum > 1.0 || normaliseWeight || (cageMode & CM_MLS)) && std::abs(sum) > 1e-15) {
+                    for (int i = 0; i < numCageTet; i++) {
+                        w[j][i] /= sum;
+                    }
                 }
             }
         }
 
         isError = static_cast<short>(mesh.ARAPprecompute());
+        if (isError == 0) {
+            gs.initNumPts = numPts;
+            gs.prevLocalToWorld = bindLocalToWorld;
+            gs.hasPrevTransform = true;
+            gs.appliedArapGen = arapGen;
+            gs.appliedCageBindGen = cageBindGen;
+        }
     }
 
     if (isError > 0) {
@@ -438,7 +634,12 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
                 }
             }
             RowVector3d trans = center.transpose() - icenter.transpose() * M;
-            A[j] = pad(M, trans.transpose());
+            Matrix4d Aj = pad(M, trans.transpose());
+            const double cov = (modern && j < static_cast<int>(mlsCoverage.size())) ? mlsCoverage[j] : 1.0;
+            if (cov < 1.0) {
+                Aj = (1.0 - cov) * Matrix4d::Identity() + cov * Aj;
+            }
+            A[j] = Aj;
         }
         for (int i = 0; i < numCageTet; i++) {
             B.Aff[i] = pad(Matrix3d::Identity(), cagePts[i] - initCagePts[i]);
@@ -448,37 +649,17 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
                       cageVertexList, cageMatrix, dummy_weight, normaliseTet);
         for (int i = 0; i < numCageTet; i++) {
             B.Aff[i] = cageMatrixI[i] * cageMatrix[i];
+            if (modern && i < static_cast<int>(cageTetCenter.size())) {
+                B.centre[i] = cageTetCenter[i];
+            } else {
+                B.centre[i] = Vector3d::Zero();
+            }
         }
         B.parametrise(blendMode);
 
 #pragma omp parallel for
         for (int j = 0; j < mesh.numTet; j++) {
-            if (blendMode == BM_SRL) {
-                blendedS[j] = expSym(blendMat(B.logS, w[j]));
-                Vector3d l = blendMat(B.L, w[j]);
-                blendedR[j] = frechetSum ? frechetSO(B.R, w[j]) : expSO(blendMat(B.logR, w[j]));
-                A[j] = pad(blendedS[j] * blendedR[j], l);
-            } else if (blendMode == BM_SSE) {
-                blendedS[j] = expSym(blendMat(B.logS, w[j]));
-                blendedSE[j] = expSE(blendMat(B.logSE, w[j]));
-                A[j] = pad(blendedS[j], Vector3d::Zero()) * blendedSE[j];
-            } else if (blendMode == BM_LOG3) {
-                blendedR[j] = blendMat(B.logGL, w[j]).exp();
-                Vector3d l = blendMat(B.L, w[j]);
-                A[j] = pad(blendedR[j], l);
-            } else if (blendMode == BM_LOG4) {
-                A[j] = blendMat(B.logAff, w[j]).exp();
-            } else if (blendMode == BM_SQL) {
-                Vector4d q = blendQuat(B.quat, w[j]);
-                Vector3d l = blendMat(B.L, w[j]);
-                blendedS[j] = blendMatLin(B.S, w[j]);
-                Quaternion<double> Qrot(q[3], q[0], q[1], q[2]);
-                Qrot.normalize();
-                blendedR[j] = Qrot.toRotationMatrix().transpose();
-                A[j] = pad(blendedS[j] * blendedR[j], l);
-            } else if (blendMode == BM_AFF) {
-                A[j] = blendMatLin(B.Aff, w[j]);
-            }
+            A[j] = B.blend(blendMode, w[j], frechetSum, 1.0, &blendedS[j]);
         }
     }
 
@@ -509,7 +690,12 @@ MStatus CageDeformerARAPNode::deform(MDataBlock& data, MItGeometry& itGeo, const
             for (int i = 0; i < mesh.numTet; i++) {
                 Matrix3d newS, newR;
                 polarHigham((mesh.tetMatrixInverse[i] * Q[i]).block<3, 3>(0, 0), newS, newR);
-                A[i].block<3, 3>(0, 0) = blendedS[i] * newR;
+                const Matrix3d Mold = A[i].block<3, 3>(0, 0);
+                const Matrix3d Mnew = blendedS[i] * newR;
+                if (modern && i < static_cast<int>(tetCenter.size())) {
+                    A[i].block<1, 3>(3, 0) += tetCenter[i].transpose() * (Mold - Mnew);
+                }
+                A[i].block<3, 3>(0, 0) = Mnew;
             }
         }
     }
@@ -558,7 +744,7 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aCageMode, outputGeom);
     attributeAffects(aCageMode, aARAP);
 
-    aConstraintMode = eAttr.create("constraintMode", "ctm", CONSTRAINT_CLOSEST);
+    aConstraintMode = eAttr.create("constraintMode", "ctm", CONSTRAINT_NEIGHBOUR);
     eAttr.addField("neighbour", CONSTRAINT_NEIGHBOUR);
     eAttr.addField("closestPt", CONSTRAINT_CLOSEST);
     eAttr.setStorable(true);
@@ -566,7 +752,7 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aConstraintMode, outputGeom);
     attributeAffects(aConstraintMode, aARAP);
 
-    aConstraintWeight = nAttr.create("constraintWeight", "cw", MFnNumericData::kDouble, 1e-10);
+    aConstraintWeight = nAttr.create("constraintWeight", "cw", MFnNumericData::kDouble, 0.02);
     nAttr.setStorable(true);
     addAttribute(aConstraintWeight);
     attributeAffects(aConstraintWeight, outputGeom);
@@ -585,7 +771,7 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aTransWeight, outputGeom);
     attributeAffects(aTransWeight, aARAP);
 
-    aBlendMode = eAttr.create("blendMode", "bm", BM_SRL);
+    aBlendMode = eAttr.create("blendMode", "bm", BM_SSE);
     eAttr.addField("expSO+expSym", BM_SRL);
     eAttr.addField("expSE+expSym", BM_SSE);
     eAttr.addField("logmatrix3", BM_LOG3);
@@ -603,7 +789,7 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aNormaliseWeight, outputGeom);
     attributeAffects(aNormaliseWeight, aARAP);
 
-    aPositiveWeight = nAttr.create("positiveWeight", "posw", MFnNumericData::kBoolean, false);
+    aPositiveWeight = nAttr.create("positiveWeight", "posw", MFnNumericData::kBoolean, true);
     nAttr.setStorable(true);
     addAttribute(aPositiveWeight);
     attributeAffects(aPositiveWeight, outputGeom);
@@ -612,13 +798,14 @@ MStatus CageDeformerARAPNode::initialize() {
     aWeightMode = eAttr.create("weightMode", "wtm", WM_INV_DISTANCE);
     eAttr.addField("inverse", WM_INV_DISTANCE);
     eAttr.addField("cut-off", WM_CUTOFF_DISTANCE);
+    eAttr.addField("gaussian", WM_GAUSSIAN);
     eAttr.addField("harmonic-cotan", WM_HARMONIC_COTAN);
     eAttr.setStorable(true);
     addAttribute(aWeightMode);
     attributeAffects(aWeightMode, outputGeom);
     attributeAffects(aWeightMode, aARAP);
 
-    aTetMode = eAttr.create("tetMode", "tm", TM_VERTEX);
+    aTetMode = eAttr.create("tetMode", "tm", TM_FACE);
     eAttr.addField("face", TM_FACE);
     eAttr.addField("edge", TM_EDGE);
     eAttr.addField("vertex", TM_VERTEX);
@@ -640,7 +827,7 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aSymmetricFace, outputGeom);
     attributeAffects(aSymmetricFace, aARAP);
 
-    aAreaWeighted = nAttr.create("areaWeighted", "aw", MFnNumericData::kBoolean, false);
+    aAreaWeighted = nAttr.create("areaWeighted", "aw", MFnNumericData::kBoolean, true);
     nAttr.setStorable(true);
     addAttribute(aAreaWeighted);
     attributeAffects(aAreaWeighted, outputGeom);
@@ -651,7 +838,7 @@ MStatus CageDeformerARAPNode::initialize() {
     addAttribute(aRotationConsistency);
     attributeAffects(aRotationConsistency, outputGeom);
 
-    aIteration = nAttr.create("iteration", "it", MFnNumericData::kShort, 1);
+    aIteration = nAttr.create("iteration", "it", MFnNumericData::kShort, 3);
     nAttr.setMin(1);
     nAttr.setStorable(true);
     addAttribute(aIteration);
@@ -668,6 +855,43 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aNormExponent, outputGeom);
     attributeAffects(aNormExponent, aARAP);
 
+    aWeightSmoothness = nAttr.create("weightSmoothness", "wsm", MFnNumericData::kDouble, 0.50);
+    nAttr.setMin(0.0);
+    nAttr.setMax(5.0);
+    nAttr.setKeyable(true);
+    nAttr.setStorable(true);
+    addAttribute(aWeightSmoothness);
+    attributeAffects(aWeightSmoothness, outputGeom);
+    attributeAffects(aWeightSmoothness, aARAP);
+
+    aAlgorithmVersion = nAttr.create("algorithmVersion", "algv", MFnNumericData::kShort, 1);
+    nAttr.setMin(0);
+    nAttr.setMax(1);
+    nAttr.setStorable(true);
+    nAttr.setKeyable(false);
+    addAttribute(aAlgorithmVersion);
+    attributeAffects(aAlgorithmVersion, outputGeom);
+    attributeAffects(aAlgorithmVersion, aARAP);
+
+    aRestCagePoints = tAttr.create("restCagePoints", "rcp", MFnData::kPointArray);
+    tAttr.setStorable(true);
+    tAttr.setHidden(true);
+    addAttribute(aRestCagePoints);
+    attributeAffects(aRestCagePoints, outputGeom);
+    attributeAffects(aRestCagePoints, aARAP);
+
+    {
+        MFnMatrixAttribute mAttr;
+        aRestGeomMatrix = mAttr.create("restGeomMatrix", "rgm");
+        mAttr.setArray(true);
+        mAttr.setStorable(true);
+        mAttr.setHidden(true);
+        mAttr.setUsesArrayDataBuilder(true);
+        addAttribute(aRestGeomMatrix);
+        attributeAffects(aRestGeomMatrix, outputGeom);
+        attributeAffects(aRestGeomMatrix, aARAP);
+    }
+
     aEffectRadius = nAttr.create("effectRadius", "er", MFnNumericData::kDouble, 8.0);
     nAttr.setMin(1e-6);
     nAttr.setStorable(true);
@@ -681,7 +905,6 @@ MStatus CageDeformerARAPNode::initialize() {
     attributeAffects(aNeighbourWeighting, outputGeom);
     attributeAffects(aNeighbourWeighting, aARAP);
 
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer cageDeformerARAP weights;");
     return MS::kSuccess;
 }
 
@@ -692,6 +915,7 @@ MStatus initializePlugin(MObject obj) {
                                  CageDeformerARAPNode::creator, CageDeformerARAPNode::initialize,
                                  MPxNode::kDeformerNode);
     CHECK_MSTATUS_AND_RETURN_IT(status);
+    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer cageDeformerARAP weights;");
     return status;
 }
 

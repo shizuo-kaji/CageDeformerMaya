@@ -49,22 +49,24 @@ global proc kajiCageDeformer_install() {
     }
 
     int $fh = `fopen $modPath "w"`;
-    if ($fh != 0) {
-        for ($v in $allVers) {
-            fprint $fh ("+ MAYAVERSION:" + $v + " CageDeformerMaya 1.0 " + $path + "\n");
-            fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins/" + $v + "\n");
-            fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins\n");
-            fprint $fh ("MAYA_SCRIPT_PATH +:= scripts\n");
-            fprint $fh ("PYTHONPATH +:= scripts\n");
-            fprint $fh ("XBMLANGPATH +:= icons\n\n");
-        }
-        fprint $fh ("+ CageDeformerMaya 1.0 " + $path + "\n");
+    if ($fh == 0) {
+        warning("Failed to write module file: " + $modPath + "\n");
+        return;
+    }
+    for ($v in $allVers) {
+        fprint $fh ("+ MAYAVERSION:" + $v + " CageDeformerMaya 1.0 " + $path + "\n");
+        fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins/" + $v + "\n");
         fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins\n");
         fprint $fh ("MAYA_SCRIPT_PATH +:= scripts\n");
         fprint $fh ("PYTHONPATH +:= scripts\n");
-        fprint $fh ("XBMLANGPATH +:= icons\n");
-        fclose $fh;
+        fprint $fh ("XBMLANGPATH +:= icons\n\n");
     }
+    fprint $fh ("+ CageDeformerMaya 1.0 " + $path + "\n");
+    fprint $fh ("MAYA_PLUG_IN_PATH +:= plug-ins\n");
+    fprint $fh ("MAYA_SCRIPT_PATH +:= scripts\n");
+    fprint $fh ("PYTHONPATH +:= scripts\n");
+    fprint $fh ("XBMLANGPATH +:= icons\n");
+    fclose $fh;
 
     // Activate immediately, evict old version paths/modules, hot-unload old plugins, clear macOS quarantine
     string $pyPath = `substituteAllString $path "'" "\\'"`;
@@ -115,12 +117,15 @@ global proc kajiCageDeformer_install() {
     $pyCmd += "        if _key in seen: continue\n";
     $pyCmd += "        seen.add(_key)\n";
     $pyCmd += "        _is_py = _pl.lower().endswith('.py') or _lp.lower().endswith('.py')\n";
-    $pyCmd += "        _need_reload = _is_py or (bool(_lp) and not _under(_lp, p))\n";
+    $pyCmd += "        _same_dir = bool(_lp) and _under(_lp, p)\n";
+    $pyCmd += "        _need_reload = _is_py or (bool(_lp) and not _same_dir)\n";
     $pyCmd += "        if _need_reload:\n";
     $pyCmd += "            if cmds.pluginInfo(_pl, query=True, unloadOk=True):\n";
     $pyCmd += "                cmds.unloadPlugin(_pl)\n";
     $pyCmd += "            else:\n";
     $pyCmd += "                busy.append(_pl)\n";
+    $pyCmd += "        elif _same_dir and cmds.pluginInfo(_pl, query=True, unloadOk=True):\n";
+    $pyCmd += "            cmds.unloadPlugin(_pl)\n";
     $pyCmd += "    except Exception:\n";
     $pyCmd += "        pass\n";
     $pyCmd += "if busy:\n";
@@ -137,7 +142,7 @@ global proc kajiCageDeformer_install() {
     $pyCmd += "    msg=(u'Prebuilt binary ('+pname+u') for Maya '+vmaj+u' ('+osn+u') was not found in plug-ins/'+vmaj+u'/.\\n'\n";
     $pyCmd += "         u'Please download CageDeformerMaya-all-platforms.zip from GitHub Releases.\\n\\n'\n";
     $pyCmd += "         u'Maya '+vmaj+u' ('+osn+u')'+u' \\u7528\\u306e\\u30d3\\u30eb\\u30c9\\u6e08\\u307f\\u30d0\\u30a4\\u30ca\\u30ea ('+pname+u') \\u304c\\u898b\\u3064\\u304b\\u308a\\u307e\\u305b\\u3093\\u3067\\u3057\\u305f\\u3002\\n'\n";
-    $pyCmd += "         u'GitHub Releases \\u304b\\u3089 CageDeformerMaya-all-platforms.zip \\u3092\\u30c0\\u30a6\\u30f3\\u30ed\\u30fc\\u30c9\\u3057\\u3066\\u4f7f\\u7528\\u3057\\u3066\\u304f\\u3060\\u3055\\u3044\\uff08C++\\u30d3\\u30eb\\u30c9\\u4e0d\\u8981\\uff09\\u3002')\n";
+    $pyCmd += "         u'GitHub Releases \\u304b\\u3089 CageDeformerMaya-all-platforms.zip \\u3092\\u30c0\\u30a6\\u30f3\\u30ed\\u30fc\\u30c9\\u3057\\u3066\\u4f7f\\u7528\\u3057\\u3066\\u304f\\u3060\\u3055\\u3044\\u3002')\n";
     $pyCmd += "    cmds.warning(msg)\n";
     $pyCmd += "    if not cmds.about(batch=True):\n";
     $pyCmd += "        cmds.confirmDialog(title='CageDeformerMaya', message=msg, button=['OK'])\n";
